@@ -1,0 +1,1753 @@
+---
+title: "Animal-to-Human Evidence Map"
+logo: pics/stride_lab_logo_transparent.png
+server: shiny
+favicon: pics/favicon.ico
+jupyter: neurotrial_dashboard
+format: 
+  dashboard:
+    scrolling: true 
+    nav-buttons:
+      - icon: github
+        href: https://github.com/Ineichen-Group/Animal2Human_Evidence_Dashboard
+---
+
+```{python}
+#| context: setup
+import math
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from shiny import render, reactive, ui
+from shinywidgets import render_widget  
+import re
+import ast
+import plotly.express as px
+import plotly.graph_objects as go
+from htmltools import HTML
+
+from matplotlib.ticker import PercentFormatter
+
+import pyarrow.dataset as ds
+import pyarrow.compute as pc
+import pyarrow as pa
+
+from datetime import datetime
+from pathlib import Path
+import os, sys, time, tracemalloc, functools, threading, logging
+from logging.handlers import RotatingFileHandler
+import sys, psutil, pyarrow as pa, resource
+
+```
+
+```{python}
+#| title: Filter Options
+#| expandable: false
+
+path_linked_parq = "./data/for_viz/transl_table_with_study_chars_NEURO_17.parquet"
+path_clin_parq   = "./data/for_viz/clinical_table_drug_disease_NEURO_17.parquet"
+path_pre_parq    = "./data/for_viz/animal_table_drug_disease_NEURO_17.parquet"
+
+# Keep data as Arrow Datasets (lazy, column-pruned IO, fast filtering)
+mapped_ds = ds.dataset(path_linked_parq, format="parquet")
+clin_ds   = ds.dataset(path_clin_parq,   format="parquet")
+pre_ds    = ds.dataset(path_pre_parq,    format="parquet")
+
+# ---- Build option lists in Arrow (no pandas round-trip) -------------------
+
+# Pull only needed columns as a small Arrow Table
+sel_tbl = mapped_ds.to_table(columns=["disease", "drug"])
+
+# disease options
+disease_arr = sel_tbl["disease"]
+disease_arr = pc.drop_null(disease_arr)                          # remove nulls
+disease_vals = pc.unique(disease_arr).to_pylist()                # distinct
+all_diseases = sorted(disease_vals)                              # sort in Python
+disease_options = all_diseases
+
+# drug options
+drug_arr = sel_tbl["drug"]
+drug_arr = pc.drop_null(drug_arr)
+drug_vals = pc.unique(drug_arr).to_pylist()
+all_drugs = sorted(drug_vals)
+drug_options = all_drugs
+
+```
+
+```{python}
+# Disable profiling by default (expensive); enable with PROFILE=1 when debugging
+ENABLE_PROF = os.getenv("PROFILE", "0") == "1"
+
+# configure logger once
+_logger = logging.getLogger("prof")
+if not _logger.handlers:  # avoid duplicate handlers on reload
+    _logger.setLevel(logging.INFO)
+
+    # log format
+    fmt = logging.Formatter(
+        "%(asctime)s %(process)d %(levelname)s %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S"
+    )
+
+    # stdout (so you still see logs in console)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    _logger.addHandler(sh)
+
+    # file (local)
+    log_path = Path(os.getenv("PROFILE_FILE", "logs/profiler.log"))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = RotatingFileHandler(log_path, maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+    fh.setFormatter(fmt)
+    _logger.addHandler(fh)
+
+_prof_lock = threading.Lock()
+
+def _proc_mem():
+    p = psutil.Process(os.getpid())
+    mi = p.memory_info()
+    rss = mi.rss
+    vms = mi.vms
+    # peak RSS best-effort (KB on Linux, bytes on macOS)
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_rss = ru if sys.platform == "darwin" else ru * 1024
+    return rss, vms, peak_rss
+
+def _arrow_bytes():
+    try:
+        return pa.default_memory_pool().bytes_allocated()
+    except Exception:
+        return None
+
+def _mb(x): return f"{(x or 0)/1024/1024:7.2f} MB"
+
+# replace your _log_profile with:
+def _log_profile(name, ms, cur_kb, peak_kb, extra=""):
+    rss, vms, peak_rss = _proc_mem()
+    ab = _arrow_bytes()
+    print(
+        f"[PROF] {datetime.utcnow().isoformat()} | {name:<32} | "
+        f"{ms:8.1f} ms | py_cur {_mb(cur_kb*1024)} | py_peak {_mb(peak_kb*1024)} | "
+        f"rss {_mb(rss)} | peak_rss {_mb(peak_rss)} | arrow {_mb(ab)} {extra}",
+        flush=True,
+    )
+
+def profiled(name=None):
+    """Decorate any function/reactive to log wall time + Python-alloc peak."""
+    def deco(fn):
+        label = name or fn.__name__
+        if not ENABLE_PROF:
+            return fn
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            tracemalloc.start()
+            t0 = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                dt = (time.perf_counter() - t0) * 1000.0
+                cur, peak = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                with _prof_lock:
+                    _log_profile(label, dt, cur/1024, peak/1024)
+        return wrapper
+    return deco
+
+class span:
+    """Context manager to time labeled sub-steps inside a function."""
+    def __init__(self, label): self.label = label
+    def __enter__(self):
+        if ENABLE_PROF:
+            tracemalloc.start()
+            self.t0 = time.perf_counter()
+    def __exit__(self, exc_type, exc, tb):
+        if not ENABLE_PROF:
+            return
+        dt = (time.perf_counter() - self.t0) * 1000.0
+        cur, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        _log_profile(self.label, dt, cur/1024, peak/1024)
+```
+
+
+```{python}
+def category_bar_chart(
+    data, 
+    category_col: str | None, 
+    title: str, 
+    top_n: int = 30,
+    dropna: bool = True,
+    na_label: str = "NA",
+):
+    """
+    If `data` is a DataFrame, it will aggregate counts on `category_col`.
+    If `data` is a Series of counts (index=category, values=count), it uses it directly.
+    """
+
+    # --- get counts --------------------------------------------------------
+    if isinstance(data, pd.Series) and category_col is None:
+        counts = data
+    else:
+        s = data[category_col]
+        if not dropna:
+            s = s.fillna(na_label)
+        counts = s.value_counts(dropna=dropna)
+
+    if counts.empty:
+        # Return an empty figure with a friendly title
+        fig = go.Figure()
+        fig.update_layout(title=title, template="plotly_white", height=400)
+        return fig
+
+    counts = counts.nlargest(top_n)
+    cats = counts.index.tolist()
+    vals = counts.values
+
+    # --- padding (30% headroom) -------------------------------------------
+    padded_max = float(vals.max()) * 1.3
+
+    # --- plot --------------------------------------------------------------
+    fig = go.Figure(
+        go.Bar(
+            x=vals,
+            y=cats,
+            orientation="h",
+            text=vals,
+            textposition="outside",
+            textfont=dict(size=11),
+            cliponaxis=False,  # let labels render outside the axis bounds
+        )
+    )
+
+    # --- layout ------------------------------------------------------------
+    # Use categoryorder/array to lock the order without creating Categoricals
+    fig.update_layout(
+        title=title,
+        template="plotly_white",
+        height=600,
+        xaxis_title="Document Count",
+        yaxis_title=(category_col or "category").replace("_", " ").title(),
+        xaxis=dict(range=[0, padded_max]),
+        yaxis=dict(autorange="reversed", categoryorder="array", categoryarray=cats),
+        margin=dict(l=120, r=40, t=60, b=60),  # room for long labels + outside text
+    )
+
+    return fig
+
+```
+
+## {.sidebar}
+```{python}
+ui.input_selectize("disease_name", "Select Disease", choices=disease_options, multiple=True, selected=None, options={"create": True})
+ui.input_selectize("drug_name", "Select Drug", choices=drug_options, multiple=True, selected=None)
+
+```
+
+```{python}
+@profiled()
+@reactive.calc
+def filtered_document_ids():
+    # Normalize inputs: Shiny may return a string for single selections
+    # or a list/tuple for multiple selections. Make sure we always
+    # operate on a Python list of strings.
+    def _norm_input(x):
+        if x is None:
+            return []
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        if isinstance(x, str):
+            # Sometimes the front-end serializes lists to a string like "['a','b']".
+            try:
+                parsed = ast.literal_eval(x)
+                if isinstance(parsed, (list, tuple)):
+                    return list(parsed)
+            except Exception:
+                pass
+            return [x]
+        # fallback
+        return list(x)
+
+    diseases = _norm_input(input.disease_name())
+    drugs = _norm_input(input.drug_name())
+
+    # 1. Build the filter expressions at the Dataset level (not the Table level)
+    masks = []
+
+    # Disease filter
+    disease_values = [d for d in diseases if d != "Show All (Dis)"]
+    if disease_values:
+        disease_mask = None
+        for d in disease_values:
+            # We use ds.field() to reference columns before they are loaded
+            m = pc.match_substring(pc.utf8_lower(ds.field("disease")), d.lower())
+            disease_mask = m if disease_mask is None else pc.or_kleene(disease_mask, m)
+        masks.append(disease_mask)
+
+    # Drug filter
+    drug_values = [d for d in drugs if d != "Show All (Drug)"]
+    if drug_values:
+        drug_mask = None
+        for d in drug_values:
+            # Use substring match (case-insensitive) for drugs as well.
+            # This handles cases where the `drug` field may contain
+            # composite or slightly different formatting.
+            m = pc.match_substring(pc.utf8_lower(ds.field("drug")), d.lower())
+            drug_mask = m if drug_mask is None else pc.or_kleene(drug_mask, m)
+        masks.append(drug_mask)
+
+    # Combine filters
+    final_filter = None
+    if masks:
+        final_filter = masks[0]
+        for m in masks[1:]:
+            final_filter = pc.and_kleene(final_filter, m)
+
+    # 2. Materialize only the necessary rows and columns
+    cols_to_load = [
+        "disease", "drug", "clinical_doc_ids", "preclinical_doc_ids",
+        "preclinical_count_text", "preclinical_count_fulltext",
+        "clinical_count", "preclinical_count", "max_phase",
+        "min_clinical_year", "min_preclinical_year", "animal_sex", 
+        "animal_species", "first_author_country", "country_unique",
+        "articles_blinding", "articles_randomization", "tested_both_sexes",
+        "species_ge2"
+    ]
+
+    if final_filter is not None:
+        # Arrow filters at the scan level (very memory efficient)
+        mapped_tbl = mapped_ds.filter(final_filter).to_table(columns=cols_to_load)
+    else:
+        # If no filter, we still only load the specific columns
+        mapped_tbl = mapped_ds.to_table(columns=cols_to_load)
+
+    # 3. Collect unique IDs using Arrow compute (avoids Python overhead)
+    nctids = []
+    if "clinical_doc_ids" in mapped_tbl.column_names and len(mapped_tbl) > 0:
+        # Flatten and unique are much faster in Arrow than Pandas
+        nctids = pc.unique(pc.list_flatten(mapped_tbl["clinical_doc_ids"])).to_pylist()
+
+    pmids = []
+    if "preclinical_doc_ids" in mapped_tbl.column_names and len(mapped_tbl) > 0:
+        pmids = pc.unique(pc.list_flatten(mapped_tbl["preclinical_doc_ids"])).to_pylist()
+
+    # 4. Convert to Pandas at the very last second
+    return mapped_tbl.to_pandas(), nctids, pmids
+```
+
+```{python}
+@reactive.calc
+@profiled()
+def filtered_clinical():
+    _, nctids, pmids = filtered_document_ids()
+    # Clinical: filter at the Dataset level and only load needed columns to save memory
+    # Ensure clinical preview includes common display columns used by the UI
+    clin_needed = [
+        "nct_id",
+        "study_official_title",
+        "start_year",
+        "completion_year",
+        "phase",
+        "overall_status",
+        "condition_names",
+        "drug_names",
+    ]
+    cols = [c for c in clin_needed if c in clin_ds.schema.names]
+    if nctids:
+        clin_tbl = clin_ds.filter(pc.is_in(ds.field("nct_id"), value_set=pa.array(nctids))).to_table(columns=cols)
+    else:
+        # empty table with the same columns
+        clin_tbl = clin_ds.to_table(columns=cols).slice(0, 0)
+
+    return clin_tbl.to_pandas()
+```
+
+```{python}
+PRECLIN_COLS = [
+    "PMID","title","journal_name","year","publication_type","first_author_country",
+    "linkbert_mapped_conditions","condition_names",
+    "linkbert_mapped_drugs","drug_names",
+    "animal_sex","animal_species","animal_strain","animal_number", "animal_number_clean", "animal_number_bin",
+    "animal_strain_norm_family",
+    "animal_age","animal_age_class",
+    "assay_type","rigor_blinding","rigor_randomization","rigor_welfare", "sample_size",
+]
+
+LIST_TO_STRING = {
+    "linkbert_mapped_conditions": "; ",
+    "linkbert_mapped_drugs": "; ",
+}
+
+MAX_ROWS_GRID = 5000  # tune as you like
+
+@reactive.calc
+@profiled()
+def preclinical_view_df():
+    # pull inputs if needed (only if your filtered_documents is Arrow-first)
+
+    # ---- get PMIDs (from your mapped_ds) ----
+    _, _, pmids = filtered_document_ids()
+
+    # ---- filter preclinical dataset by PMID at the Dataset level and project only needed cols ---
+    cols = [c for c in PRECLIN_COLS if c in pre_ds.schema.names]
+    if pmids:
+        pre_tbl = pre_ds.filter(pc.is_in(ds.field("PMID"), value_set=pa.array(pmids))).to_table(columns=cols)
+    else:
+        pre_tbl = pre_ds.to_table(columns=cols).slice(0, 0)
+
+    # optional: exclude 'no full text'
+    if "animal_strain" in pre_tbl.column_names:
+        keep_mask = pc.not_equal(
+            pc.utf8_lower(pc.utf8_trim_whitespace(pc.fill_null(pre_tbl["animal_strain"], ""))),
+            "no full text"
+        )
+        pre_tbl = pre_tbl.filter(keep_mask)
+
+    # ---- Arrow-side transforms: join lists to strings ---------------------
+    for col, sep in LIST_TO_STRING.items():
+        if col in pre_tbl.column_names and pa.types.is_list(pre_tbl.schema.field(col).type):
+            pre_tbl = pre_tbl.set_column(
+                pre_tbl.column_names.index(col),
+                col,
+                pc.list_join(pre_tbl[col], sep)
+            )
+
+    # ---- order and limit rows BEFORE pandas -------------------------------
+    if "year" in pre_tbl.column_names:
+        # sort by year desc, then PMID desc (stable) for deterministic top-N
+        sort_keys = [("year", "descending")]
+        if "PMID" in pre_tbl.column_names:
+            sort_keys.append(("PMID", "descending"))
+        pre_tbl = pre_tbl.sort_by(sort_keys)
+
+    #if len(pre_tbl) > MAX_ROWS_GRID:
+     #   pre_tbl = pre_tbl.slice(0, MAX_ROWS_GRID)
+
+    # ---- convert a small, clean table to pandas ---------------------------
+    pre_df = pre_tbl.to_pandas()
+    return pre_df
+```
+
+# Project Overview
+
+## Row {height=50vh}
+
+### Column {width=65%}
+
+::: {.card style="height:100%; padding:2rem;"}
+
+## 💊🐭➡️👤🧠📊 Animal-to-Human Translation Dashboard
+
+This dashboard provides interactive access to a curated dataset for exploring how evidence from **preclinical neuroscience research** relates to **clinical development**.
+
+It enables **browsing, filtering, and analysis** of translational evidence, supporting systematic investigation of patterns in early-stage drug development and related human studies.
+
+---
+
+### 🔍 What you can do here
+
+<ul style="margin-top:0.5rem; line-height:1.7; padding-left:1.2rem;">
+  <li>Explore curated <b>drug–disease relationships</b></li>
+  <li>Browse linked <b>preclinical publications</b> and <b>clinical trials</b></li>
+  <li>Analyze <b>study counts</b>, <b>timelines</b>, and <b>translation patterns</b></li>
+  <li>Interactively filter and navigate the underlying dataset</li>
+</ul>
+
+---
+
+### ⚙️ How the data is built
+
+The dataset accessible through this dashboard is generated via a multi-stage **natural language processing (NLP)** pipeline:
+
+- Large-scale **literature retrieval** from PubMed  
+- Automated **animal study classification and curation**  
+- **Named entity recognition (NER)** for drugs and diseases  
+- **Entity normalization** using UMLS and MONDO  
+- Integration with **ClinicalTrials.gov and FDA data**  
+
+:::
+
+## Row
+
+### Column {width=50%}
+
+::: {.card style="padding:1.5rem;"}
+## 🧰 Code & Data Resources
+
+<ul style="line-height:1.6;">
+<li>
+<a href="https://github.com/Ineichen-Group/Preclinical_DrugDisease_Translation_Pipeline" target="_blank" rel="noopener noreferrer">
+Preclinical Drug–Disease Translation Pipeline
+</a><br>
+<span style="color:#555;">End-to-end pipeline for extracting, normalizing, and linking preclinical and clinical evidence using NLP.</span>
+</li>
+
+<br>
+
+<li>
+<a href="https://zenodo.org/records/19390481" target="_blank" rel="noopener noreferrer">
+Preclinical Translation Data
+</a><br>
+<span style="color:#555;">Curated dataset of preclinical studies linking drugs and diseases, including extracted evidence from biomedical literature.</span>
+</li>
+
+<br>
+
+<li>
+<a href="https://zenodo.org/records/19351891" target="_blank" rel="noopener noreferrer">
+Clinical Data
+</a><br>
+<span style="color:#555;">Curated clinical trial dataset with standardized drug–disease relationships and trial metadata.</span>
+</li>
+
+</ul>
+:::
+
+### Column
+
+::: {.card style="padding:1.5rem;"}
+## 📚 Related Publications
+
+<ul style="line-height:1.6;">
+
+<li>
+<b>NeuroTrialNER: An Annotated Corpus for Neurological Diseases and Therapies in Clinical Trial Registries</b><br>
+Simona E. Doneva, Tilia Ellendorff, Beate Sick, Jean-Philippe Goldman, Amelia E. Cannon, Gerold Schneider, Benjamin V. Ineichen<br>
+<em>EMNLP 2024</em><br>
+<a href="https://doi.org/10.18653/v1/2024.emnlp-main.1050" target="_blank" rel="noopener noreferrer">DOI: 10.18653/v1/2024.emnlp-main.1050</a>
+</li>
+
+<br>
+
+<li>
+<b>StudyTypeTeller—Large language models to automatically classify research study types for systematic reviews</b><br>
+Simona E. Doneva, Shirin de Viragh, Hanna Hubarava, Stefan Schandelmaier, Matthias Briel, Benjamin V. Ineichen<br>
+<em>Research Synthesis Methods, 2025</em><br>
+<a href="https://doi.org/10.1017/rsm.2025.10031" target="_blank" rel="noopener noreferrer">DOI: 10.1017/rsm.2025.10031</a>
+</li>
+
+<br>
+
+<li>
+<b>PreClinIE: An Annotated Corpus for Information Extraction in Preclinical Studies</b><br>
+Simona E. Doneva, Hanna Hubarava, Pia Haervelid, Wolfgang Zürrer, Julia Bugajska, Bernard Hild, David Brüschweiler, Gerold Schneider, Tilia Ellendorff, Benjamin V. Ineichen<br>
+<em>BioNLP 2025</em><br>
+<a href="https://doi.org/10.18653/v1/2025.bionlp-1.8" target="_blank" rel="noopener noreferrer">DOI: 10.18653/v1/2025.bionlp-1.8</a>
+</li>
+
+</ul>
+
+</div>
+:::
+
+## Row {height=180px}
+
+### Column {width=50%}
+
+::: {.card style="padding:1.5rem;"}
+## Team & Contact
+
+<a href="https://ineichen-group.github.io/website/" 
+   target="_blank" 
+   rel="noopener noreferrer"
+   style="display:flex; align-items:center; gap:12px; text-decoration:none; color:inherit;">
+
+  <img src="pics/stride_lab_logo_transparent.png" style="height:45px;">
+
+</a>
+
+<br>
+**Benjamin Victor Ineichen**  
+University of Bern  
+📧 benjamin.ineichen@unibe.ch
+
+<br>
+
+**Simona Emilova Doneva**  
+University of Zurich  
+📧 simona.doneva@uzh.ch 
+
+:::
+
+### Column
+
+::: {.card style="height:100%; display:flex; align-items:center; justify-content:center;"}
+
+## Institutions & Organisations
+
+<div style="display:flex; gap:60px; align-items:center; justify-content:center; flex-wrap:wrap;">
+
+<img src="pics/uzh_logo.png" style="height:90px;">
+<img src="pics/camarades_zurich.png" style="height:100px;">
+<img src="pics/unibe_logo.png" style="height:90px;">
+<img src="pics/dcr_logo.png" style="height:90px;">
+<img src="pics/snf_logo.png" style="height:90px;">
+
+</div>
+
+:::
+
+# Mapped Studies
+
+## Row {height=85px}
+
+```{python}
+@reactive.calc
+def clinical_count():
+    df = filtered_clinical()                 
+    return int(df["nct_id"].nunique())
+
+@reactive.calc
+def preclinical_count():
+    df = preclinical_view_df()               
+    return int(df["PMID"].nunique())
+
+@reactive.calc
+def disease_count():
+    filtered_df, _, _ = filtered_document_ids()  
+    return int(filtered_df["disease"].nunique())
+
+@reactive.calc
+def drug_count():
+    filtered_df, _, _ = filtered_document_ids()
+    return int(filtered_df["drug"].nunique())
+  
+def proportion_calc(sum_char, sum_total):
+    if sum_total == 0:
+        return 0
+    return round((sum_char / sum_total) * 100)
+
+
+@reactive.calc
+def preclinical_props():
+    filtered_df, _, _ = filtered_document_ids()
+
+    # use skipna behavior of sum() directly; no need for fillna(0)
+    total_fulltext = filtered_df["preclinical_count_fulltext"].sum()
+    total_pairs = len(filtered_df)
+
+    return {
+        "masking": proportion_calc(filtered_df["articles_blinding"].sum(), total_fulltext),
+        "randomization": proportion_calc(filtered_df["articles_randomization"].sum(), total_fulltext),
+        "both_sexes": proportion_calc(filtered_df["tested_both_sexes"].sum(), total_pairs),
+        "species_ge2": proportion_calc(filtered_df["species_ge2"].sum(), total_pairs),
+    }
+  
+# --- lightweight renders (no plotting) ------------------------------------
+def _kpi_box(label: str, value):
+    if isinstance(value, (int, float)):
+        value_str = f"{value:,}"
+    else:
+        value_str = str(value)
+
+    return ui.div(
+        {"style": "font-size:22px;font-weight:600;text-align:center;padding:8px;"
+                  "border:1px solid #eee;border-radius:10px;background:#fafafa;"},
+        f"{value_str} {label}"
+    )
+```
+
+## Row {height=50px}
+<div style="margin:0; padding:0; font-size:16px;">
+📊 <b>Included Studies Overview:</b>
+</div>
+
+## Row {height=85px}
+### Column
+```{python}
+@render.ui
+def preclinical_text():
+    return _kpi_box("Animal Studies", preclinical_count())
+```
+
+### Column
+```{python}
+@render.ui
+def clinical_text():
+    return _kpi_box("Clinical Trials", clinical_count())
+```
+
+### Column
+```{python}
+@render.ui
+def diseases_text():
+    return _kpi_box("Unique Diseases", disease_count())
+  
+```
+### Column
+```{python}
+@render.ui
+def drugs_text():
+    return _kpi_box("Unique Drugs", drug_count())
+```
+
+## Row {height=50px}
+<div style="margin:0; padding:0; font-size:16px;">
+🐭 <b>Animal Study Design Indicators:</b>
+</div>
+
+## Row {height=85px}
+
+### Column
+```{python}
+@render.ui
+def masking_prop_text():
+    return _kpi_box("Masking", f"{preclinical_props()['masking']}%")
+```
+
+### Column
+```{python}
+@render.ui
+def randomization_prop_text():
+    return _kpi_box("Randomization", f"{preclinical_props()['randomization']}%")
+```
+
+### Column
+```{python}
+@render.ui
+def sex_prop_text():
+    return _kpi_box("in both sexes", f"{preclinical_props()['both_sexes']}%")
+  
+```
+### Column
+```{python}
+@render.ui
+def species_prop_text():
+    return _kpi_box("in >=2 species", f"{preclinical_props()['species_ge2']}%")
+```
+
+## Row {height=20%}
+
+### Column {.tabset}
+
+```{python}
+#| title: Filtered data
+
+@render.data_frame
+def datagrid():
+    filtered_df, _, _ = filtered_document_ids()
+    df_to_show = filtered_df[
+        [
+            "disease",
+            "drug",
+            "min_preclinical_year",
+            "min_clinical_year",
+            "preclinical_count_text",
+            "animal_sex",
+            "animal_species",
+            "country_unique",
+            "clinical_count",
+            "max_phase",
+            
+        ]
+    ].rename(columns={
+        "disease": "Disease",
+        "drug": "Drug",
+        "clinical_count": "# Clinical Trials",
+        "preclinical_count_text": "# Preclinical (Full-Text)",
+        "max_phase": "Max Phase",
+        "min_preclinical_year": "First Preclinical",
+        "min_clinical_year": "First Clinical",
+        "animal_sex": "Tested in animal sex",
+        "animal_species": "Tested in species",
+        "country_unique": "# Countries"
+    })
+    return render.DataTable(
+        df_to_show,
+        width="100%",
+        filters=True,
+    )
+```
+
+## Row {height=800px}
+
+### Column
+```{python}
+@render_widget
+def disease_bar_chart():
+    filtered_df, _, _ = filtered_document_ids()
+    
+    top_n = 20
+
+    # Group and summarize
+    drug_counts = filtered_df.groupby("disease")[["preclinical_count", "clinical_count"]].sum()
+    drug_counts["total_count"] = drug_counts["preclinical_count"] + drug_counts["clinical_count"]
+    drug_counts = drug_counts.sort_values("total_count", ascending=False).head(top_n)
+    drug_counts = drug_counts.reset_index()
+
+    # Melt for grouped bar
+    melted = drug_counts.melt(
+        id_vars="disease", 
+        value_vars=["preclinical_count", "clinical_count"],
+        var_name="Study Type", 
+        value_name="Count"
+    )
+
+    # Ensure the y-axis (disease) is ordered by total count (most frequent on top)
+    melted["disease"] = pd.Categorical(
+        melted["disease"],
+        categories=drug_counts["disease"],
+        ordered=True
+    )
+
+    fig = px.bar(
+        melted,
+        x="Count",
+        y="disease",
+        color="Study Type",
+        orientation="h",
+        text="Count",
+        title=f"Top {top_n} Diseases: Preclinical vs Clinical Study Counts",
+        template="plotly_white",
+        color_discrete_sequence=px.colors.qualitative.Safe
+    )
+
+    fig.update_layout(
+        yaxis_title="Disease",
+        xaxis_title="Study Count",
+        height=500,
+        barmode="group",
+        #legend_title="Study Type",
+        yaxis=dict(autorange="reversed", tickfont=dict(size=16)),  # 🔁 Most frequent on top
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1,
+            font=dict(size=14),
+        ),
+        title_y=0.98,
+        margin=dict(t=120),
+    )
+
+    fig.update_traces(textposition="outside", textfont_size=14)
+
+    return fig
+```
+
+### Column
+```{python}
+@render_widget
+def drug_bar_chart():
+    filtered_df, _, _ = filtered_document_ids()
+    
+    top_n = 20
+
+    # Group and summarize
+    drug_counts = filtered_df.groupby("drug")[["preclinical_count", "clinical_count"]].sum()
+    drug_counts["total_count"] = drug_counts["preclinical_count"] + drug_counts["clinical_count"]
+    drug_counts = drug_counts.sort_values("total_count", ascending=False).head(top_n)
+    drug_counts = drug_counts.reset_index()
+
+    # Melt for grouped bar
+    melted = drug_counts.melt(
+        id_vars="drug", 
+        value_vars=["preclinical_count", "clinical_count"],
+        var_name="Study Type", 
+        value_name="Count"
+    )
+
+    # Ensure the y-axis (drug) is ordered by total count (most frequent on top)
+    melted["drug"] = pd.Categorical(
+        melted["drug"],
+        categories=drug_counts["drug"],
+        ordered=True
+    )
+
+    fig = px.bar(
+        melted,
+        x="Count",
+        y="drug",
+        color="Study Type",
+        orientation="h",
+        text="Count",
+        title=f"Top {top_n} Drugs: Preclinical vs Clinical Study Counts",
+        template="plotly_white",
+        color_discrete_sequence=px.colors.qualitative.Safe
+    )
+
+    fig.update_layout(
+        yaxis_title="Drug",
+        xaxis_title="Study Count",
+        height=500,
+        barmode="group",
+        legend_title="Study Type",
+        yaxis=dict(autorange="reversed", tickfont=dict(size=16)),  # 🔁 Most frequent on top
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1,
+            font=dict(size=14),
+        ),
+        title_y=0.98,
+        margin=dict(t=120),
+    )
+
+    fig.update_traces(textposition="outside", textfont_size=14)
+
+    return fig
+```
+
+## Row {height=600px}
+
+```{python}
+@render_widget
+def study_over_time_chart():
+    clinical_df = filtered_clinical()
+    preclinical_df = preclinical_view_df()
+    # Count studies by year
+    preclinical_by_year = preclinical_df["year"].value_counts().sort_index().astype(int)
+    clinical_by_year = clinical_df["start_year"].value_counts().sort_index().astype(int)
+
+    # Combine and align years
+    study_counts = pd.DataFrame({
+        "Preclinical": preclinical_by_year,
+        "Clinical": clinical_by_year
+    }).fillna(0).astype(int).sort_index()
+    study_counts.index = study_counts.index.astype(int)
+
+    # Reset index for Plotly
+    study_counts = study_counts.reset_index().rename(columns={"index": "Year"})
+
+    fig = px.bar(
+        study_counts,
+        x="Year",
+        y=["Preclinical", "Clinical"],
+        barmode="group",
+        text_auto=True,
+        title="Number of Preclinical vs Clinical Studies Over Time",
+        template="plotly_white",
+        labels={"value": "Number of Studies", "variable": "Study Type"},
+        color_discrete_sequence=px.colors.qualitative.Safe
+    )
+
+    fig.update_layout(
+        xaxis_title="Year",
+        yaxis_title="Study Count",
+        legend_title="Study Type",
+        height=400,
+        legend=dict(
+          orientation="h",
+          yanchor="bottom",
+          y=1.02,
+          xanchor="right",
+          x=1,
+          font=dict(size=14) 
+          )
+    )
+
+    return fig
+```
+
+```{python}
+def preprocess_multilabel_columns(df, condition_col="condition_names", drug_col="drug_names", sep=";"):
+    cols = ["PMID", condition_col, drug_col]
+    # Filter for columns that actually exist in the input dataframe
+    exploded_df = df.loc[:, [c for c in cols if c in df.columns]].copy()
+
+    # Process Condition Column
+    exploded_df[condition_col] = exploded_df[condition_col].astype("string").fillna("").str.split(sep)
+    exploded_df = exploded_df.explode(condition_col, ignore_index=True)
+    exploded_df[condition_col] = exploded_df[condition_col].str.strip()
+    # Remove empty strings resulting from the split
+    exploded_df = exploded_df[exploded_df[condition_col] != ""]
+
+    # Process Drug Column
+    exploded_df[drug_col] = exploded_df[drug_col].astype("string").fillna("").str.split(sep)
+    exploded_df = exploded_df.explode(drug_col, ignore_index=True)
+    exploded_df[drug_col] = exploded_df[drug_col].str.strip()
+    # Remove empty strings resulting from the split
+    exploded_df = exploded_df[exploded_df[drug_col] != ""]
+
+    return exploded_df
+
+```
+
+```{python}
+def plot_top_entity_bar_plotly(
+    df,
+    id_column: str,
+    entity_column: str,
+    title_label: str = "Entity",
+    top_n: int = 20,
+    color: str = "#E69F00",
+    as_percent: bool = False
+):
+    df_filtered = df[df[entity_column].notna() & (df[entity_column] != "")]
+    total_studies = df_filtered[id_column].nunique()
+
+    counts = (
+        df_filtered.groupby(entity_column)[id_column]
+        .nunique()
+        .nlargest(top_n)
+    )
+    entity_counts = counts.rename("Count").reset_index()
+
+    if as_percent:
+        entity_counts["Value"] = entity_counts["Count"] / total_studies * 100
+        entity_counts["Text"] = (
+            entity_counts["Count"].astype(str)
+            + " ("
+            + entity_counts["Value"].round().astype(int).astype(str)
+            + "%)"
+        )
+        xaxis_title = "Total (%)"
+    else:
+        entity_counts["Value"] = entity_counts["Count"]
+        entity_counts["Text"] = entity_counts["Count"].astype(str)
+        xaxis_title = "Number of Studies"
+
+    max_val = entity_counts["Value"].max() if len(entity_counts) else 1
+    padded_max = max_val * 1.15
+
+    title = (
+        f"{title_label}s by Unique {id_column}"
+        if len(entity_counts) < top_n
+        else f"Top {top_n} {title_label}s by Unique {id_column}"
+    )
+
+    fig = px.bar(
+        entity_counts,
+        x="Value",
+        y=entity_column,
+        orientation="h",
+        template="plotly_white",
+        color_discrete_sequence=px.colors.qualitative.Safe,
+        text="Text"
+    )
+
+    fig.update_traces(textposition="outside")
+    fig.update_layout(
+        title=title,
+        xaxis_title=xaxis_title,
+        yaxis_title=title_label,
+        yaxis=dict(autorange="reversed"),
+        font=dict(size=14),
+        margin=dict(l=80, r=20, t=60, b=40),
+        xaxis_range=[0, padded_max]
+    )
+
+    return fig
+  
+def plot_reporting_summary(
+    df,
+    id_column: str = "PMID",
+    columns: dict | None = None,
+    title: str = "Welfare and Rigor Reporting Summary"
+):
+
+    if columns is None:
+        columns = {
+            "rigor_welfare": "Welfare",
+            "rigor_blinding": "Masking",
+            "rigor_randomization": "Randomization",
+        }
+
+    total_docs = df[id_column].nunique()
+
+    rows = []
+    for col, label in columns.items():
+        if col not in df.columns:
+            continue
+
+        reported_mask = (
+            df[col].notna()
+            & (df[col].astype(str).str.strip() != "")
+            & (~df[col].astype(str).str.lower().str.contains("not-reported"))
+        )
+
+        reported_n = df.loc[reported_mask, id_column].nunique()
+        reported_pct = (reported_n / total_docs * 100) if total_docs > 0 else 0
+
+        rows.append({
+            "Metric": label,
+            "Count": reported_n,
+            "Percent": reported_pct,
+            "Text": f"{reported_n} ({round(reported_pct):.0f}%)"
+        })
+
+    summary_df = pd.DataFrame(rows).sort_values("Percent", ascending=True)
+
+    fig = px.bar(
+        summary_df,
+        x="Percent",
+        y="Metric",
+        orientation="h",
+        text="Text",
+        template="plotly_white",
+        color_discrete_sequence=px.colors.qualitative.Safe,
+        title=title
+    )
+
+    fig.update_traces(textposition="outside")
+    fig.update_layout(
+        xaxis_title="Reported in Total (%)",
+        yaxis_title="",
+        xaxis_range=[0, 100],
+        height=350,
+        margin=dict(l=80, r=20, t=60, b=40),
+    )
+
+    return fig
+```
+
+```{python}
+
+def _prep_exploded(df: pd.DataFrame, col: str, max_label_length: int | None):
+    x = df.loc[:, ["PMID", "year", col]].copy()
+
+    x[col] = x[col].astype("string").fillna("")
+    x[col] = x[col].str.split(",")
+    x = x.explode(col, ignore_index=False)
+    x[col] = x[col].astype("string").str.strip()
+    x = x[x[col] != ""]
+
+    if max_label_length and max_label_length > 0:
+        x[col] = x[col].str.slice(0, max_label_length).where(
+            x[col].str.len() <= max_label_length,
+            x[col].str.slice(0, max_label_length) + "…"
+        )
+
+    return x
+
+def _top_values_by_unique_pmids(exploded: pd.DataFrame, col: str, top_n: int):
+    return (
+        exploded.groupby(col)['PMID'].nunique()
+        .sort_values(ascending=False)
+        .head(top_n)
+    )
+    
+def plot_prevalence_over_time_plotly(
+    df: pd.DataFrame,
+    column_with_comma_values: str,
+    top_n: int = 10,
+    max_label_length: int = 15,
+    include_rest: bool = False,
+    min_yearly_papers: int = 20,
+):
+    """Prevalence (share of papers per year) for Top-N values — Plotly version."""
+    col = column_with_comma_values
+    exploded = _prep_exploded(df, col, max_label_length)
+
+    # Top-N selection and yearly totals
+    top_counts = _top_values_by_unique_pmids(exploded, col, top_n)
+    top_values = top_counts.index.tolist()
+    yearly_totals = exploded.groupby('year')['PMID'].nunique().sort_index()
+    valid_years = yearly_totals[yearly_totals >= min_yearly_papers].index
+
+    # Yearly counts for Top-N (keep Top-N order)
+    top_yearly = (
+        exploded[exploded[col].isin(top_values) & exploded['year'].isin(valid_years)]
+        .groupby(['year', col])['PMID'].nunique()
+        .unstack(fill_value=0)
+        .reindex(valid_years, fill_value=0)
+        .reindex(columns=top_values, fill_value=0)
+    )
+
+    # Optional "Rest"
+    if include_rest:
+        any_top = (
+            exploded[exploded[col].isin(top_values) & exploded['year'].isin(valid_years)]
+            .groupby(['year', 'PMID']).size().reset_index(name='n')
+            .groupby('year')['PMID'].nunique()
+            .reindex(valid_years, fill_value=0)
+        )
+        rest_counts = (yearly_totals.reindex(valid_years) - any_top).clip(lower=0)
+        top_yearly['Rest'] = rest_counts
+
+    # Prevalence
+    denom = yearly_totals.reindex(valid_years).replace(0, pd.NA)
+    with pd.option_context('mode.use_inf_as_na', True):
+        prevalence = top_yearly.div(denom, axis=0).fillna(0)
+
+    # Long form for Plotly
+    if prevalence.empty:
+        # Return an empty-but-styled figure
+        fig = px.line(template="plotly_white")
+        fig.update_layout(
+            title=f"Prevalence Over Time (years with ≥{min_yearly_papers} papers)",
+            xaxis_title="", yaxis_title="",
+            yaxis=dict(range=[0, 1], tickformat=".0%"), legend_title=col
+        )
+        return fig
+
+    df_long = prevalence.reset_index().melt(
+        id_vars="year", var_name=col, value_name="share"
+    )
+
+    # Keep legend order as Top-N (+ Rest at end if present)
+    category_order = top_values + (["Rest"] if include_rest else [])
+    if category_order:
+        df_long[col] = pd.Categorical(df_long[col], categories=category_order, ordered=True)
+
+    fig = px.line(
+        df_long,
+        x="year",
+        y="share",
+        color=col,
+        template="plotly_white",
+    )
+    fig.update_layout(
+        title=f"Prevalence Over Time (years with ≥{min_yearly_papers} papers)",
+        xaxis_title="",
+        yaxis_title="",
+        legend_title=col,
+        margin=dict(l=40, r=20, t=60, b=40),
+    )
+    fig.update_yaxes(range=[0, 1], tickformat=".0%")
+
+    return fig
+  
+def plot_reporting_trends_over_time(
+    df: pd.DataFrame,
+    id_column: str = "PMID",
+    year_column: str = "year",
+    columns: dict | None = None,
+    min_yearly_papers: int = 20,
+    title: str = "Reporting Trends Over Time",
+):
+    import pandas as pd
+    import plotly.express as px
+
+    if columns is None:
+        columns = {
+            "rigor_welfare": "Welfare",
+            "rigor_blinding": "Masking",
+            "rigor_randomization": "Randomization",
+            "sample_size": "Sample Size Calculation",
+        }
+
+    x = df.copy()
+
+    # keep only rows with usable year + id
+    x = x[x[year_column].notna() & x[id_column].notna()].copy()
+    x[year_column] = pd.to_numeric(x[year_column], errors="coerce")
+    x = x[x[year_column].notna()].copy()
+    x[year_column] = x[year_column].astype(int)
+
+    # denominator: unique studies per year
+    yearly_totals = (
+        x.groupby(year_column)[id_column]
+        .nunique()
+        .sort_index()
+    )
+
+    valid_years = yearly_totals[yearly_totals >= min_yearly_papers].index
+
+    rows = []
+    for col, label in columns.items():
+        if col not in x.columns:
+            continue
+
+        # reported = non-empty and not placeholder text
+        reported_mask = (
+            x[col].notna()
+            & (x[col].astype(str).str.strip() != "")
+            & (~x[col].astype(str).str.lower().str.contains("not-reported", na=False))
+            & (~x[col].astype(str).str.lower().str.contains("no full text", na=False))
+        )
+
+        yearly_reported = (
+            x.loc[reported_mask]
+            .groupby(year_column)[id_column]
+            .nunique()
+            .reindex(valid_years, fill_value=0)
+        )
+
+        denom = yearly_totals.reindex(valid_years)
+        share = yearly_reported / denom
+
+        tmp = pd.DataFrame({
+            "year": valid_years,
+            "share": share.values,
+            "count": yearly_reported.values,
+            "total": denom.values,
+            "metric": label,
+        })
+        rows.append(tmp)
+
+    if not rows:
+        fig = px.line(template="plotly_white")
+        fig.update_layout(
+            title=title,
+            xaxis_title="Year",
+            yaxis_title="Reported in Total (%)",
+        )
+        fig.update_yaxes(range=[0, 1], tickformat=".0%")
+        return fig
+
+    plot_df = pd.concat(rows, ignore_index=True)
+
+    plot_df["text"] = (
+        plot_df["count"].astype(str)
+        + " ("
+        + (plot_df["share"] * 100).round(0).astype(int).astype(str)
+        + "%)"
+    )
+
+    fig = px.line(
+        plot_df,
+        x="year",
+        y="share",
+        color="metric",
+        markers=True,
+        template="plotly_white",
+        hover_data={
+            "year": True,
+            "metric": True,
+            "count": True,
+            "total": True,
+            "share": ":.1%",
+        },
+    )
+
+    fig.update_layout(
+        title=f"{title} (years with ≥{min_yearly_papers} studies)",
+        xaxis_title="Year",
+        yaxis_title="Reported in Total (%)",
+        legend_title="Reporting Item",
+        margin=dict(l=40, r=20, t=60, b=40),
+        height=500,
+    )
+    fig.update_yaxes(range=[0, 1], tickformat=".0%")
+
+    return fig
+```
+
+# Animal Studies
+
+## Row {height=85px}
+
+### Column
+```{python}
+
+@reactive.calc
+@profiled()
+def preclinical_summary():
+    df = preclinical_view_df()
+    return {
+        "n_studies": int(df["PMID"].nunique()),
+        "n_animals": int(df["animal_number_clean"].sum()),
+    }
+    
+@render.ui
+def preclinical_text_preclin_view():
+    return _kpi_box("Animal Studies", preclinical_summary()["n_studies"])
+```
+
+### Column
+```{python}
+@render.ui
+def nr_animals_text_preclin_view():
+    return _kpi_box("Animals", f"{preclinical_summary()['n_animals']:,}")
+```
+
+## Row
+```{python}
+#| title: PubMed Animal Studies 
+
+@render.ui
+def pubmed_button_preclinical():
+    df = preclinical_view_df()
+    # find a PMID-like column (case-insensitive)
+    pmid_cols = [c for c in df.columns if c.lower() == "pmid" or "pmid" in c.lower()]
+    if not pmid_cols:
+        return ui.p("No PMIDs available.")
+
+    col = pmid_cols[0]
+    pmids = df[col].dropna().astype(str).unique().tolist()
+
+    if len(pmids) == 0:
+        return ui.p("No article selected.")
+
+    if len(pmids) > 1500:
+        return ui.div(
+            ui.p(f"Selected {len(pmids)} articles. To search PubMed, narrow your filters to under 1500."),
+            class_="btn btn-outline-primary",
+        )
+
+    joined_pmids = "+".join(pmids)
+    url = f"https://pubmed.ncbi.nlm.nih.gov/?term={joined_pmids}"
+
+    return ui.a(
+        f"Selected {len(pmids)} articles. Click to see all articles on PubMed.",
+        href=url,
+        target="_blank",
+        class_="btn btn-outline-primary",
+        title="View selected articles on PubMed",
+    )
+
+PRECLIN_RENAME = {
+    "PMID": "PMID",
+    "title": "Title",
+    "journal_name": "Journal",
+    "year": "Publication Year",
+    "publication_type": "Publication Type",
+    "first_author_country": "First Author Country",
+    "linkbert_mapped_conditions": "Mapped Conditions",
+    "condition_names": "Conditions",
+    "linkbert_mapped_drugs": "Mapped Drugs",
+    "drug_names": "Drugs",
+    "animal_species": "Animal Species",
+    "animal_strain": "Animal Strain",
+    "animal_sex": "Animal Sex",
+    "animal_number": "Animal #",
+    "animal_strain_norm_family": "Strain Family",
+    "animal_age": "Animal Age",
+    "animal_age_class": "Age Class",
+    "assay_type": "Assay Type",
+    "rigor_blinding": "Masking",
+    "rigor_randomization": "Randomization",
+    "rigor_welfare": "Welfare",
+    "sample_size": "Sample Size",
+    "animal_number_bin" : "Animal # Bin",
+}
+
+
+@render.data_frame
+def datagrid_preclinical():
+    preclinical_df = preclinical_view_df()
+
+    excl = {"animal_number_clean"}
+    cols = [c for c in PRECLIN_COLS if c in preclinical_df.columns and c not in excl]
+
+    to_show = preclinical_df.loc[:, cols].head(1000).rename(columns=PRECLIN_RENAME)
+
+    # Render PMID as an HTML anchor so clicking the PMID opens PubMed.
+    # Some DataGrid renderers may escape HTML; the JS linkifier below will
+    # replace plain text cells too — but we include the anchor here to be explicit.
+    if "PMID" in to_show.columns:
+        to_show = to_show.copy()
+        to_show["PMID"] = to_show["PMID"].astype(str).apply(lambda x: HTML(f'<a href="https://pubmed.ncbi.nlm.nih.gov/{x}/" target="_blank" rel="noopener noreferrer">{x}</a>'))
+
+    return render.DataTable(
+        to_show,
+        width="100%",
+        filters=True,
+    )
+
+    
+@reactive.calc
+@profiled()
+def preclinical_entities_flat():
+    df = preclinical_view_df()
+    cols = ["PMID", "condition_names", "drug_names"]
+    cols = [c for c in cols if c in df.columns]
+    return preprocess_multilabel_columns(df[cols], condition_col="condition_names", drug_col="drug_names", sep=";")
+```
+
+## Row
+```{python}
+#| title: Disease
+@render_widget
+def plot_disease_number():
+    df_flat = preclinical_entities_flat()
+    return plot_top_entity_bar_plotly(
+        df=df_flat,
+        id_column="PMID",
+        entity_column="condition_names",
+        title_label="Condition"
+    )
+
+```
+
+```{python}
+#| title: Drug
+@render_widget
+def plot_drug_number():
+    df_flat = preclinical_entities_flat()
+    return plot_top_entity_bar_plotly(
+        df=df_flat,
+        id_column="PMID",
+        entity_column="drug_names",
+        title_label="Drug"
+    )
+```
+
+## Row
+
+### Column
+```{python}
+#| title: Reporting Quality
+@render_widget
+def plot_reporting_summary_panel():
+    preclinical_df = preclinical_view_df()
+    return plot_reporting_summary(
+        preclinical_df,
+        columns={
+            "rigor_welfare": "Welfare",
+            "rigor_blinding": "Masking",
+            "rigor_randomization": "Randomization",
+            "sample_size": "Sample Size Calculation",
+        },
+        title="Reporting of Key Study Design Features"
+    )
+```
+
+### Column
+```{python}
+#| title: Reporting Trends
+@render_widget
+def plot_reporting_trends():
+    preclinical_df = preclinical_view_df()
+    return plot_reporting_trends_over_time(preclinical_df)
+```
+
+## Row
+
+```{python}
+#| title: Animal Species
+@render_widget
+
+def plot_animal_species():
+  preclinical_df = preclinical_view_df()
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="animal_species", title_label="Document Count by Animal Species", as_percent=True)
+  #return category_bar_chart(preclinical_df, "animal_species", "Document Count by Animal Species")
+
+```
+
+```{python}
+#| title: Animal Species Trend
+@render_widget
+
+def plot_animal_species_trend():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(preclinical_df, "animal_species")
+
+```
+
+## Row
+
+```{python}
+#| title: Animal Strain
+@render_widget
+
+def plot_animal_strain():
+  preclinical_df = preclinical_view_df()
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="animal_strain", title_label="Document Count by Animal Strain", as_percent=True)
+  #return category_bar_chart(preclinical_df, "animal_strain", "Document Count by Animal Strain")
+
+```
+
+```{python}
+#| title: Animal Strain Trend
+@render_widget
+
+def plot_animal_strain_trend():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(preclinical_df, "animal_strain")
+
+```
+
+## Row
+
+```{python}
+#| title: Animal Sex
+@render_widget
+
+def plot_animal_sex():
+  preclinical_df = preclinical_view_df()
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="animal_sex", title_label="Document Count by Animal Sex", as_percent=True)
+  #return category_bar_chart(preclinical_df, "animal_sex", "Document Count by Animal Sex")
+
+```
+
+```{python}
+#| title: Animal Sex Trend
+@render_widget
+
+def plot_animal_sex_trend():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(preclinical_df, "animal_sex")
+
+```
+
+## Row
+
+```{python}
+#| title: Assay (Outcome)
+@render_widget
+
+def plot_assay_evaluated():
+  preclinical_df = preclinical_view_df()
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="assay_type", title_label="Document Count by Assay Type", as_percent=True)
+  #return category_bar_chart(preclinical_df, "assay_type", "Document Count by Assay Type")
+
+```
+
+```{python}
+#| title: Assay (Outcome) Trend
+@render_widget
+
+def plot_assay_evaluated_trend():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(preclinical_df, "assay_type")
+
+```
+
+## Row
+
+```{python}
+#| title: Animal Number
+@render_widget
+
+def plot_animal_nr_evaluated():
+  preclinical_df = preclinical_view_df()
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="animal_number_bin", title_label="Document Count by Animal Number Bin", as_percent=True)
+```
+
+```{python}
+#| title: Animal Number Trend
+@render_widget
+
+def plot_animal_nr_evaluated_trend():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(preclinical_df, "animal_number_bin")
+
+```
+
+
+## Row
+```{python}
+#| title: Article First Author Country
+@render_widget
+
+def plot_first_author_country():
+  preclinical_df = preclinical_view_df()
+  
+  return plot_top_entity_bar_plotly(preclinical_df, id_column="PMID", entity_column="first_author_country", title_label="First Author Country", as_percent=True)
+
+```
+
+
+```{python}
+#| title: First Author Country Over Time
+@render_widget
+
+def plot_first_author_country_over_time():
+  preclinical_df = preclinical_view_df()
+  return plot_prevalence_over_time_plotly(
+        preclinical_df, "first_author_country", include_rest=False
+    )
+
+```
+
+
+# Clinical Trials
+
+```{python}
+#| title: ClinicalTrials.gov Records (Preview)
+
+CLIN_RENAME = {
+    "nct_id": "NCT ID",
+    "study_official_title": "Study Title",
+    "start_year": "Start Year",
+    "completion_year": "Completion Year",
+    "phase": "Phase",
+    "overall_status": "Status",
+    "condition_names": "Conditions",
+    "drug_names": "Drugs",
+}
+
+@render.data_frame
+def datagrid_clinical():
+    clinical_df = filtered_clinical()
+
+    cols = [
+        "nct_id",
+        "study_official_title",
+        "start_year",
+        "completion_year",
+        "phase",
+        "overall_status",
+        "condition_names",
+        "drug_names",
+    ]
+
+
+    # Render NCT ID as an HTML anchor so clicking opens ClinicalTrials.gov
+    if "nct_id" in clinical_df.columns:
+        clinical_df = clinical_df.copy()
+        clinical_df["nct_id"] = clinical_df["nct_id"].astype(str).apply(lambda x: HTML(f'<a href="https://clinicaltrials.gov/ct2/show/{x}" target="_blank" rel="noopener noreferrer">{x}</a>'))
+
+    to_show = (
+        clinical_df[cols]
+        .rename(columns=CLIN_RENAME).head(1000)
+    )
+    return render.DataTable(
+        to_show,
+        width="100%",
+        filters=True,
+    )
+```
+
+## Row
+
+### Column {height=50%}
+
+```{python}
+@render_widget  
+def phase_bar_chart():  
+    clinical_df = filtered_clinical()
+
+    phase_order = [
+        'Early Phase 1',
+        'Phase 1',
+        'Phase 1/2',
+        'Phase 2',
+        'Phase 2/3',
+        'Phase 3',
+        'Phase 4',
+        'Not Applicable'
+    ]
+        # Count the occurrences of each phase
+    phase_counts = clinical_df['phase'].value_counts().reindex(phase_order, fill_value=0).reset_index()
+    phase_counts.columns = ['phase', 'count']
+    
+    # Create the bar chart with counts displayed on top of the bars
+    bar_chart = px.bar(
+        phase_counts, 
+        x='phase', 
+        y='count',
+        title="Distribution of Phases",
+        template="plotly_white",
+        category_orders={'phase': phase_order},
+        color_discrete_sequence=px.colors.qualitative.Safe,  # Set a more vibrant color scale
+        text='count'  # Display counts on top of the bars
+    )
+    bar_chart.update_traces(textposition='outside', textfont_size=12)
+
+    return bar_chart 
+```
+
+### Column {height=50%}
+
+
+```{python}
+@render_widget
+def status_bar_chart():
+    clinical_df = filtered_clinical()
+
+    # Count the occurrences of each overall status
+    status_counts = clinical_df['overall_status'].value_counts().reset_index()
+    status_counts.columns = ['overall_status', 'count']
+    status_counts = status_counts.sort_values(by='count', ascending=True)
+
+    # Create the bar chart with the correct x and y axes
+    bar_chart = px.bar(
+        status_counts, 
+        x='count', 
+        y='overall_status',  # Correctly specify the y-axis as the count
+        title="Distribution of Overall Status",
+        template="plotly_white",
+        text='count',  # Display counts on top of the bars
+        color_discrete_sequence=px.colors.qualitative.Safe,
+        orientation='h'
+    )
+
+    bar_chart.update_traces(textposition='outside', textfont_size=12)
+    
+    return bar_chart
+```
